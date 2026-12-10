@@ -3,7 +3,7 @@
 //! Parsing is deliberately tolerant: fields may be missing or named differently on
 //! older firmware, and every value is optional.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -13,9 +13,33 @@ pub const UPGRADE_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 /// A device that has not answered a status query within this time counts as unreachable,
 /// whatever its (possibly stale, retained) LWT says.
 pub const NO_ANSWER_AFTER: Duration = Duration::from_secs(30);
-/// The status query is sent again after this long without an answer, up to QUERY_TRIES times.
-pub const QUERY_RETRY: Duration = Duration::from_secs(5);
-pub const QUERY_TRIES: u8 = 3;
+/// The status of a device is asked one small command at a time (never `Status 0`, whose
+/// single 3 KB answer can make an ESP8266 drop its MQTT connection). A command without an
+/// answer is sent again after this long, up to QUERY_TRIES times.
+pub const QUERY_RETRY: Duration = Duration::from_secs(8);
+pub const QUERY_TRIES: u8 = 2;
+/// A device that has just connected is left alone this long: at boot it publishes INFO1-3,
+/// its discovery and STATE by itself, and it is busiest.
+pub const QUERY_GRACE: Duration = Duration::from_secs(30);
+/// Coming online again this soon after a status query counts as a reconnect we may have
+/// caused: the next query waits twice as long each time (up to QUERY_BACKOFF_MAX).
+pub const FLAP_WINDOW: Duration = Duration::from_secs(3 * 60);
+pub const QUERY_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+/// At most this many devices are being asked for their status at the same time.
+pub const QUERY_PARALLEL: usize = 4;
+/// The status commands, in order: (command, payload, answer topic suffix).
+const QUERY_STEPS: &[(&str, &str, &str)] = &[
+    ("STATUS", "2", "STATUS2"),
+    ("STATUS", "4", "STATUS4"),
+    ("STATUS", "1", "STATUS1"),
+    ("STATUS", "", "STATUS"),
+    ("STATUS", "5", "STATUS5"),
+    ("STATUS", "6", "STATUS6"),
+    ("STATUS", "3", "STATUS3"),
+    ("STATUS", "11", "STATUS11"),
+    ("STATUS", "10", "STATUS10"),
+    ("MODULE", "", "MODULE"),
+];
 /// Tasmota acknowledges "Upgrade 1" at once; without that, the commands are sent again
 /// after this long, and the step fails after twice this long.
 pub const UPGRADE_ACK: Duration = Duration::from_secs(15);
@@ -116,9 +140,18 @@ pub struct Device {
     pub asked: Option<Instant>,
     /// A STATUS answer came since the last LWT.
     pub status_seen: bool,
-    /// When the full status was last asked, and how many times since the last LWT.
-    pub queried_at: Option<Instant>,
-    pub query_tries: u8,
+    /// Status commands still to send, one at a time (see `QUERY_STEPS`).
+    pub query_steps: VecDeque<(&'static str, &'static str, &'static str)>,
+    /// The next status command is not sent before this.
+    pub query_at: Option<Instant>,
+    /// The status command sent and not answered yet: when, and how many times.
+    pub query_wait: Option<(Instant, u8)>,
+    /// When the last status query began.
+    pub query_began: Option<Instant>,
+    /// Times in a row the device came online again soon after a status query.
+    pub flaps: u32,
+    /// The queued status query has not sent its first command yet.
+    pub query_new: bool,
 
     pub device_name: Option<String>,
     pub friendly_name: Option<String>,
@@ -324,13 +357,32 @@ impl Device {
 
     /// LWT received. Every LWT starts over: the device is asked for its full status again
     /// (when it says Online) and counts as online only once it answers.
-    fn set_online(&mut self, online: bool) {
+    /// `live`: a real (re)connection, not a retained LWT replayed by the broker.
+    fn set_online(&mut self, online: bool, live: bool) {
+        // A retained "Online" replayed by the broker (at start, possibly more than once,
+        // often after the retained discovery has already queued the status query) is no
+        // news: nothing to reset.
+        if online && !live && self.online != Some(false) {
+            self.online = Some(true);
+            return;
+        }
         self.online = Some(online);
         self.queried = false;
         self.answered = false;
         self.asked = None;
         self.status_seen = false;
-        self.query_tries = 0;
+        self.query_steps.clear();
+        self.query_wait = None;
+        // When the status may be asked: at once for a device found at start, after a grace
+        // period for one that just connected, later still if it keeps reconnecting.
+        self.query_at = None;
+        if online && live {
+            let upgrading = self.upgrade.as_ref().is_some_and(Upgrade::is_active);
+            let soon = self.query_began.is_some_and(|t| t.elapsed() < FLAP_WINDOW);
+            self.flaps = if soon && !upgrading { self.flaps + 1 } else { 0 };
+            let wait = (QUERY_GRACE * 2u32.saturating_pow(self.flaps)).min(QUERY_BACKOFF_MAX);
+            self.query_at = Some(Instant::now() + wait);
+        }
         if let Some(u) = &mut self.upgrade {
             if !online && u.is_active() {
                 u.phase = UpgradePhase::Restarting;
@@ -720,6 +772,7 @@ impl Store {
                     d.retained_topics.insert(format!("{base}sensors"));
                 }
                 self.query_if_needed(&key, &mut out);
+                self.pump_queries(&mut out);
             }
             return out;
         }
@@ -790,9 +843,19 @@ impl Store {
         if !is_lwt && !retained {
             d.answered = true;
             d.asked = None;
+            // The answer to the status command sent: the next one can go.
+            if !is_tele
+                && d.query_wait.is_some()
+                && d.query_steps
+                    .front()
+                    .is_some_and(|s| s.2 == suffix || suffix == "RESULT")
+            {
+                d.query_steps.pop_front();
+                d.query_wait = None;
+            }
         }
         match (is_tele, suffix.as_str()) {
-            (true, "LWT") => d.set_online(payload.eq_ignore_ascii_case("online")),
+            (true, "LWT") => d.set_online(payload.eq_ignore_ascii_case("online"), !retained),
             (true, "STATE") => {
                 if let Some(v) = &json {
                     d.parse_state(v)
@@ -828,6 +891,7 @@ impl Store {
         }
 
         self.query_if_needed(&key, &mut out);
+        self.pump_queries(&mut out);
         out
     }
 
@@ -891,12 +955,91 @@ impl Store {
             return;
         }
         d.queried = true;
-        d.queried_at = Some(Instant::now());
-        d.query_tries = 1;
-        if !d.answered {
-            d.asked = Some(Instant::now());
+        if d.http_host.is_some() {
+            if !d.answered {
+                d.asked = Some(Instant::now());
+            }
+            self.query(key, out);
+        } else {
+            self.queue_query(key);
         }
-        self.query(key, out);
+    }
+
+    /// Puts the status commands in the device's queue; `pump_queries` sends them.
+    fn queue_query(&mut self, key: &str) {
+        let need_ssids = self.ssids.iter().any(Option::is_none);
+        let Some(d) = self.devices.get_mut(key) else {
+            return;
+        };
+        d.query_steps = QUERY_STEPS.iter().copied().collect();
+        if need_ssids {
+            d.query_steps.push_back(("SSID1", "", "SSID1"));
+            d.query_steps.push_back(("SSID2", "", "SSID2"));
+        }
+        d.query_wait = None;
+        d.query_new = true;
+    }
+
+    /// Sends the next status command of the devices whose turn it is: one command per
+    /// device at a time, after the previous one was answered (or given up), and at most
+    /// `QUERY_PARALLEL` devices at once.
+    fn pump_queries(&mut self, out: &mut Vec<Action>) {
+        let now = Instant::now();
+        let mut busy = self
+            .devices
+            .values()
+            .filter(|d| d.query_wait.is_some())
+            .count();
+        for d in self.devices.values_mut() {
+            // A command without an answer: sent again, then skipped. A device that has not
+            // answered anything at all is not asked the rest.
+            if let Some((sent, tries)) = d.query_wait
+                && sent.elapsed() >= QUERY_RETRY
+            {
+                if tries < QUERY_TRIES {
+                    if let Some(&(cmd, payload, _)) = d.query_steps.front() {
+                        d.query_wait = Some((now, tries + 1));
+                        out.push(Action::Publish {
+                            topic: d.cmnd(cmd),
+                            payload: payload.into(),
+                        });
+                    }
+                    continue;
+                }
+                d.query_wait = None;
+                busy = busy.saturating_sub(1);
+                if d.answered {
+                    d.query_steps.pop_front();
+                } else {
+                    d.query_steps.clear();
+                }
+            }
+            if d.query_wait.is_some()
+                || d.online == Some(false)
+                || d.query_at.is_some_and(|t| now < t)
+            {
+                continue;
+            }
+            let Some(&(cmd, payload, _)) = d.query_steps.front() else {
+                continue;
+            };
+            if busy >= QUERY_PARALLEL {
+                continue;
+            }
+            if d.query_new {
+                d.query_new = false;
+                d.query_began = Some(now);
+            }
+            busy += 1;
+            d.query_wait = Some((now, 1));
+            if !d.answered && d.asked.is_none() {
+                d.asked = Some(now);
+            }
+            out.push(Action::Publish {
+                topic: d.cmnd(cmd),
+                payload: payload.into(),
+            });
+        }
     }
 
     fn handle_discovery(&mut self, payload: &str, out: &mut Vec<Action>) -> Option<String> {
@@ -961,27 +1104,10 @@ impl Store {
         Some(t.to_string())
     }
 
+    /// HTTP-only devices: one `Status 0` request (no MQTT connection to upset).
     fn query(&self, key: &str, out: &mut Vec<Action>) {
-        let Some(d) = self.devices.get(key) else {
-            return;
-        };
-        if d.http_host.is_some() {
+        if let Some(d) = self.devices.get(key) {
             out.extend(http_action(d, "Status 0"));
-            return;
-        }
-        let mut send = |cmd: &str, payload: &str| {
-            out.push(Action::Publish {
-                topic: d.cmnd(cmd),
-                payload: payload.into(),
-            })
-        };
-        send("STATUS", "0");
-        send("MODULE", "");
-        if self.ssids[0].is_none() {
-            send("SSID1", "");
-        }
-        if self.ssids[1].is_none() {
-            send("SSID2", "");
         }
     }
 
@@ -996,11 +1122,23 @@ impl Store {
             .map(|(k, _)| k.clone())
             .collect();
         for k in keys {
-            if let Some(d) = self.devices.get_mut(&k).filter(|d| !d.answered) {
-                d.asked = Some(Instant::now());
+            let Some(d) = self.devices.get_mut(&k) else {
+                continue;
+            };
+            // Asked by the user: no waiting for a grace period or a backoff.
+            d.query_at = None;
+            if d.http_host.is_some() {
+                if !d.answered {
+                    d.asked = Some(Instant::now());
+                }
+                self.query(&k, &mut out);
+            } else {
+                // A device that has not answered gets a new chance to.
+                d.asked = None;
+                self.queue_query(&k);
             }
-            self.query(&k, &mut out);
         }
+        self.pump_queries(&mut out);
         out
     }
 
@@ -1324,25 +1462,7 @@ impl Store {
     /// sent right away can be lost.
     pub fn check_timeouts(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
-        let again: Vec<String> = self
-            .devices
-            .iter_mut()
-            .filter(|(_, d)| {
-                d.online != Some(false)
-                    && d.queried
-                    && !d.status_seen
-                    && d.query_tries < QUERY_TRIES
-                    && d.queried_at.is_some_and(|t| t.elapsed() >= QUERY_RETRY)
-            })
-            .map(|(k, d)| {
-                d.query_tries += 1;
-                d.queried_at = Some(Instant::now());
-                k.clone()
-            })
-            .collect();
-        for k in again {
-            self.query(&k, &mut out);
-        }
+        self.pump_queries(&mut out);
         for d in self.devices.values_mut() {
             if let Some(u) = &mut d.upgrade
                 && matches!(u.phase, UpgradePhase::Sent)
@@ -1503,7 +1623,8 @@ mod tests {
     #[test]
     fn lwt_then_state() {
         let mut s = Store::default();
-        let out = s.handle("tele/credenza/LWT", "Online");
+        s.handle("tele/credenza/LWT", "Online");
+        let out = after_grace(&mut s, "credenza");
         assert!(out.iter().any(
             |a| matches!(a, Action::Publish { topic, .. } if topic == "cmnd/credenza/STATUS")
         ));
@@ -1583,7 +1704,8 @@ mod tests {
         assert_eq!(d.offline_label(), Some("No answer"));
 
         // Plugged in: the device sends LWT Online again and answers.
-        assert!(sent(&s.handle("tele/plug/LWT", "Online"), "/STATUS"));
+        s.handle("tele/plug/LWT", "Online");
+        assert!(sent(&after_grace(&mut s, "plug"), "/STATUS"));
         s.handle("stat/plug/STATUS0", &status_fwr("13.3.0(tasmota32)"));
         assert!(s.devices["plug"].is_online());
         assert!(s.command("plug", "POWER1", "TOGGLE").is_some());
@@ -1599,7 +1721,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.initial_actions().len(), 1);
-        let a = s.handle("headquarters/room-3/tele/fan/LWT", "Online");
+        let mut a = s.handle("headquarters/room-3/tele/fan/LWT", "Online");
+        a.extend(after_grace(&mut s, "fan"));
         let d = &s.devices["fan"];
         assert_eq!(d.cmnd("STATUS"), "headquarters/room-3/cmnd/fan/STATUS");
         assert!(a.iter().any(|x| matches!(x, Action::Subscribe(t) if t == "headquarters/room-3/stat/fan/+")));
@@ -1676,8 +1799,8 @@ mod tests {
         s.handle("tele/plug/STATE", r#"{"Wifi":{"RSSI":60}}"#);
         assert!(s.devices["plug"].is_online());
         // No Offline in between (a stale "Online" before): still a new full status query.
-        let out = s.handle("tele/plug/LWT", "Online");
-        assert!(sent(&out, "/STATUS"));
+        s.handle("tele/plug/LWT", "Online");
+        assert!(sent(&after_grace(&mut s, "plug"), "/STATUS"));
         assert!(
             !s.devices["plug"].is_online(),
             "online again only after it answers"
@@ -1771,17 +1894,117 @@ mod tests {
         );
     }
 
+    /// Sends the commands that are due now, as `check_timeouts` does on every tick.
+    fn tick(s: &mut Store) -> Vec<Action> {
+        s.check_timeouts()
+    }
+
+    /// Ends the grace period of `key` and sends what is due.
+    fn after_grace(s: &mut Store, key: &str) -> Vec<Action> {
+        s.devices.get_mut(key).unwrap().query_at = None;
+        tick(s)
+    }
+
+    fn cmds(out: &[Action]) -> Vec<String> {
+        out.iter()
+            .filter_map(|a| match a {
+                Action::Publish { topic, payload } => Some(format!("{topic} {payload}")),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn status_query_is_asked_again_when_lost() {
         let mut s = Store::default();
-        assert!(sent(&s.handle("tele/sw/LWT", "Online"), "/STATUS"));
-        // Lost (Tasmota was not subscribed yet): nothing comes back.
-        assert!(s.check_timeouts().is_empty(), "not before QUERY_RETRY");
-        s.devices.get_mut("sw").unwrap().queried_at = Some(long_ago(QUERY_RETRY * 2));
-        assert!(sent(&s.check_timeouts(), "/STATUS"));
-        s.handle("stat/sw/STATUS0", &status_fwr("7.2.0(lite)"));
-        s.devices.get_mut("sw").unwrap().queried_at = Some(long_ago(QUERY_RETRY * 2));
-        assert!(s.check_timeouts().is_empty(), "answered: no more queries");
+        // Retained LWT (found at start): asked at once, one command only.
+        assert_eq!(cmds(&s.handle_message("tele/sw/LWT", "Online", true)), ["cmnd/sw/STATUS 2"]);
+        assert!(tick(&mut s).is_empty(), "not before QUERY_RETRY");
+        let d = s.devices.get_mut("sw").unwrap();
+        d.query_wait = Some((long_ago(QUERY_RETRY * 2), 1));
+        assert_eq!(cmds(&tick(&mut s)), ["cmnd/sw/STATUS 2"], "sent again");
+        let d = s.devices.get_mut("sw").unwrap();
+        d.query_wait = Some((long_ago(QUERY_RETRY * 2), QUERY_TRIES));
+        assert!(tick(&mut s).is_empty(), "no answer at all: the rest is not asked");
+        assert!(s.devices["sw"].query_steps.is_empty());
+    }
+
+    #[test]
+    fn status_is_asked_one_small_command_at_a_time() {
+        let mut s = Store::default();
+        let first = s.handle_message("tele/sw/LWT", "Online", true);
+        assert_eq!(cmds(&first), ["cmnd/sw/STATUS 2"]);
+        assert!(!sent(&first, "STATUS 0"));
+        // Nothing more until the answer.
+        assert!(tick(&mut s).is_empty());
+        let next = s.handle("stat/sw/STATUS2", r#"{"StatusFWR":{"Version":"16.0.0(tasmota)"}}"#);
+        assert_eq!(cmds(&next), ["cmnd/sw/STATUS 4"]);
+        let next = s.handle("stat/sw/STATUS4", r#"{"StatusMEM":{"Free":400}}"#);
+        assert_eq!(cmds(&next), ["cmnd/sw/STATUS 1"]);
+        assert!(s.devices["sw"].status_seen);
+        // An unrelated message is not the answer.
+        assert!(cmds(&s.handle("stat/sw/POWER", "ON")).is_empty());
+        // A command left unanswered by a device that answers others is skipped.
+        let d = s.devices.get_mut("sw").unwrap();
+        d.query_wait = Some((long_ago(QUERY_RETRY * 2), QUERY_TRIES));
+        assert_eq!(cmds(&tick(&mut s)), ["cmnd/sw/STATUS "]);
+        let mut all = Vec::new();
+        for (_, _, suffix) in &QUERY_STEPS[3..] {
+            all.extend(cmds(&s.handle(&format!("stat/sw/{suffix}"), "{}")));
+        }
+        assert!(all.iter().any(|c| c == "cmnd/sw/SSID1 "));
+        all.extend(cmds(&s.handle("stat/sw/RESULT", r#"{"SSId1":"home"}"#)));
+        all.extend(cmds(&s.handle("stat/sw/RESULT", r#"{"SSId2":""}"#)));
+        assert!(s.devices["sw"].query_steps.is_empty(), "{all:?}");
+        assert!(tick(&mut s).is_empty());
+    }
+
+    #[test]
+    fn a_device_that_just_connected_is_left_alone_for_a_while() {
+        let mut s = Store::default();
+        // Live LWT: a real (re)connection.
+        assert!(cmds(&s.handle("tele/sw/LWT", "Online")).is_empty());
+        assert!(cmds(&s.handle("tele/sw/STATE", r#"{"POWER":"ON"}"#)).is_empty());
+        assert!(tick(&mut s).is_empty(), "grace period");
+        assert!(s.devices["sw"].is_online(), "its own messages show it is there");
+        s.devices.get_mut("sw").unwrap().query_at = Some(long_ago(Duration::from_secs(1)));
+        assert_eq!(cmds(&tick(&mut s)), ["cmnd/sw/STATUS 2"]);
+    }
+
+    #[test]
+    fn reconnecting_soon_after_a_query_backs_off() {
+        let mut s = Store::default();
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            s.handle("tele/sw/LWT", "Online");
+            let d = s.devices.get_mut("sw").unwrap();
+            waits.push(d.query_at.unwrap().duration_since(Instant::now()).as_secs() + 1);
+            d.query_at = Some(long_ago(Duration::from_secs(1)));
+            assert_eq!(cmds(&tick(&mut s)), ["cmnd/sw/STATUS 2"]);
+            // The device drops the connection right after.
+            s.handle("tele/sw/LWT", "Offline");
+        }
+        assert_eq!(waits, [30, 60, 120, 240, 480, 900, 900]);
+        // Back to normal once it stays up past FLAP_WINDOW.
+        s.handle("tele/sw/LWT", "Online");
+        let d = s.devices.get_mut("sw").unwrap();
+        d.query_began = Some(long_ago(FLAP_WINDOW * 2));
+        s.handle("tele/sw/LWT", "Online");
+        assert_eq!(s.devices["sw"].flaps, 0);
+        // Refresh by the user: no waiting.
+        assert!(sent(&s.refresh_all(), "/STATUS"));
+    }
+
+    #[test]
+    fn few_devices_are_asked_at_the_same_time() {
+        let mut s = Store::default();
+        let mut out = Vec::new();
+        for i in 0..10 {
+            out.extend(s.handle_message(&format!("tele/d{i}/LWT"), "Online", true));
+        }
+        assert_eq!(cmds(&out).len(), QUERY_PARALLEL);
+        let next = s.handle("stat/d0/STATUS2", "{}");
+        assert_eq!(cmds(&next), ["cmnd/d0/STATUS 4"], "d0 keeps its place");
     }
 
     #[test]

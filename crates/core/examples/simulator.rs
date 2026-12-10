@@ -772,11 +772,15 @@ fn handle(client: &Client, fakes: &Arc<Mutex<Vec<Fake>>>, topic: &str, cmd: &str
     let stat = |s: &str| format!("stat/{topic}/{s}");
 
     match cmd {
-        "STATUS" if payload == "0" => send(stat("STATUS0"), f.status0().to_string()),
         "STATUS" if payload == "3" => send(
             stat("STATUS3"),
             json!({ "StatusLOG": f.status_log() }).to_string(),
         ),
+        "STATUS" => {
+            if let Some((suffix, body)) = status_part(&f.status0(), payload) {
+                send(stat(&suffix), body.to_string())
+            }
+        }
         c if c.starts_with("SETOPTION") => {
             use tasmota_derust_core::setoption;
             let Ok(n) = c[9..].parse::<u16>() else { return };
@@ -1190,6 +1194,27 @@ fn http_answer(
     ("200 OK", body.to_string())
 }
 
+/// The answer to `Status <n>`, cut out of the full status: (topic suffix, message).
+fn status_part(full: &Value, n: &str) -> Option<(String, Value)> {
+    let key = match n.trim() {
+        "0" => return Some(("STATUS0".into(), full.clone())),
+        "" => "Status",
+        "1" => "StatusPRM",
+        "2" => "StatusFWR",
+        "3" => "StatusLOG",
+        "4" => "StatusMEM",
+        "5" => "StatusNET",
+        "6" => "StatusMQT",
+        "7" => "StatusTIM",
+        "10" => "StatusSNS",
+        "11" => "StatusSTS",
+        _ => return None,
+    };
+    // Tasmota always answers, even with nothing to report.
+    let part = full.get(key).cloned().unwrap_or_else(|| json!({}));
+    Some((format!("STATUS{}", n.trim()), json!({ key: part })))
+}
+
 /// Commands to the custom-FullTopic devices: Status, Power, Module, SSId.
 fn room_command(client: &Client, fakes: &Arc<Mutex<Vec<Fake>>>, topic: &str, payload: &str) {
     let parts: Vec<&str> = topic.split('/').collect();
@@ -1201,7 +1226,11 @@ fn room_command(client: &Client, fakes: &Arc<Mutex<Vec<Fake>>>, topic: &str, pay
     };
     let cmd = cmd.to_ascii_uppercase();
     match cmd.as_str() {
-        "STATUS" => send("STATUS0", f.status0().to_string()),
+        "STATUS" => {
+            if let Some((suffix, body)) = status_part(&f.status0(), payload) {
+                send(&suffix, body.to_string())
+            }
+        }
         "MODULE" => send("RESULT", json!({"Module": {"1": f.module}}).to_string()),
         c if c.starts_with("SSID") => {
             let i = if c.ends_with('2') { 1 } else { 0 };
