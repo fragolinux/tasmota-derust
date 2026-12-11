@@ -26,7 +26,7 @@ pub const QUERY_GRACE: Duration = Duration::from_secs(30);
 pub const FLAP_WINDOW: Duration = Duration::from_secs(3 * 60);
 pub const QUERY_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
 /// At most this many devices are being asked for their status at the same time.
-pub const QUERY_PARALLEL: usize = 4;
+pub const QUERY_PARALLEL: usize = 10;
 /// The status commands, in order: (command, payload, answer topic suffix).
 const QUERY_STEPS: &[(&str, &str, &str)] = &[
     ("STATUS", "2", "STATUS2"),
