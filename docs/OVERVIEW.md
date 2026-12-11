@@ -220,6 +220,19 @@ not see them. Settings now take **FullTopic patterns** (`headquarters/+/%prefix%
 with their own FullTopic. The app listens to the LWT they imply, learns each device's real
 FullTopic from it, and the devices then work like any other (relays, console, upgrades).
 
+### 1.3.1 and 1.3.2: gentle on small devices
+
+With the app open, some ESP8266 boards (1 MB Sonoff Basic, XY-WFUSB) reconnected to the broker
+every few seconds, their MqttCount climbing without end. Each time a device came online the
+app asked for `Status 0` (one answer of about 3 KB), and again 5 and 10 s later when it did not
+arrive: a busy board could drop its connection while answering, come back online, and be asked
+again. The status is now asked with single small `Status <n>` commands, one per device at a
+time, each after the previous answer. A device that has just connected is left alone for 30 s
+(it publishes its own INFO and STATE meanwhile), and one that comes back soon after being asked
+waits twice as long each time, up to 15 minutes. On a real board MqttCount stayed at 1, after a
+restart and with the app opened cold. 1.3.2 asks 10 devices at a time instead of 4, so a
+53-device list fills in about 3 s, and moves to UniFFI 0.33.
+
 ## What each version does today
 
 All three share the same Rust core, so device handling, discovery, upgrade logic, SetOption
