@@ -3,7 +3,9 @@ name: Home Assistant app
 
 on:
   push:
-    branches: [ha-app]
+    branches: [main, ha-app]
+    # A new version is what releases the app.
+    paths: [homeassistant/config.yaml]
   workflow_dispatch:
 
 permissions:
@@ -11,6 +13,8 @@ permissions:
 
 env:
   IMAGE: ghcr.io/fragolinux/tasmota-derust-ha
+  TRIVY_VERSION: "0.76.2"
+  TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
 
 jobs:
   build:
@@ -28,17 +32,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and push
+      - name: Build
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCH: ${{ matrix.arch }}
         run: |
           version=$(sed -n 's/^version: "\(.*\)"/\1/p' homeassistant/config.yaml)
           test -n "$version"
           docker build -f homeassistant/Dockerfile --build-arg BUILD_VERSION="$version" \
             -t "$IMAGE:$version-$ARCH" .
+          echo "TAG=$IMAGE:$version-$ARCH" >> "$GITHUB_ENV"
+      # The same packages on both architectures: one scan is enough.
+      - name: Scan the image
+        if: matrix.arch == 'amd64'
+        run: |
+          f="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLO "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$f"
+          echo "${TRIVY_SHA256}  $f" | sha256sum -c -
+          sudo tar -xzf "$f" -C /usr/local/bin trivy
+          trivy image --quiet --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 "$TAG"
+      - name: Push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:$version-$ARCH"
+          docker push "$TAG"
 
   manifest:
     name: Join the two architectures
