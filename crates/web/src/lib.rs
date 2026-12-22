@@ -1382,6 +1382,15 @@ mod tests {
         assert!(!INDEX_HTML.contains("\"/api/") && !INDEX_HTML.contains("`/api/"));
     }
 
+    /// A password field makes browsers fill in the login saved for the address (Home
+    /// Assistant's) and write its user name in the search box: `class="secret"` instead.
+    #[test]
+    fn page_has_no_password_fields() {
+        assert!(!INDEX_HTML.contains("<input type=\"password\""));
+        assert!(!INDEX_HTML.contains("\" type=\"password\""));
+        assert_eq!(INDEX_HTML.matches("class=\"secret\"").count(), 5);
+    }
+
     #[test]
     fn login_is_required_when_set() {
         let broker = BrokerConfig {

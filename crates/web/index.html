@@ -216,6 +216,9 @@ a.btn.primary { display: inline-block; background: var(--accent); color: #fff; b
 .wifi-slot { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 8px 0; }
 .wifi-slot .use { color: var(--green); font-weight: 600; font-size: 12.5px; }
 .wifi-slot label { display: block; font-size: 12.5px; color: var(--muted); margin-top: 8px; }
+/* Passwords for the devices, hidden like a password field. Not type="password": the browser
+   would fill in the login saved for this address (Home Assistant's), and the search box with it. */
+.secret { -webkit-text-security: disc; }
 .wifi-slot input, #pwInput { width: 100%; border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
   padding: 6px 8px; border-radius: 6px; font: inherit; margin-top: 3px; }
 
@@ -464,7 +467,7 @@ dialog#favDlg { width: min(680px, calc(100vw - 24px)); max-width: none; }
 <dialog id="pwDlg">
   <h3>Web password</h3>
   <p id="pwText"></p>
-  <input type="password" id="pwInput" autocomplete="off" placeholder="Password of the device's web interface">
+  <input type="text" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" id="pwInput" placeholder="Password of the device's web interface">
   <div class="dlg-buttons"><button class="btn" id="pwCancel">Cancel</button><button class="btn primary" id="pwOk">OK</button></div>
 </dialog>
 <input type="file" id="restoreFile" accept=".dmp,application/octet-stream" hidden>
@@ -1684,7 +1687,7 @@ async function openFind() {
     also those without MQTT. Those not on MQTT are added to the list, marked HTTP. Only devices that answer as
     Tasmota are added: Shelly, routers and other web servers are left out.</p>
     <div class="form-row"><label for="findRange">Addresses</label><input id="findRange" placeholder="e.g. 192.168.1.0/24, 192.168.1.20-80"></div>
-    <div class="form-row"><label for="findPw">Web password</label><input id="findPw" type="password" autocomplete="off" placeholder="only if your devices have one"></div>
+    <div class="form-row"><label for="findPw">Web password</label><input id="findPw" type="text" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="only if your devices have one"></div>
     <div class="progress"><div id="findBar"></div></div><div id="findMsg" style="color:var(--muted)"></div>`;
   const dlg = $("dlg");
   const done = confirmDialog("Find devices on the network", body, "Search");
@@ -1739,7 +1742,7 @@ async function enableMqtt() {
     <div class="form-row"><label for="mqHost">Broker</label><input id="mqHost" value="${esc(def.host)}"></div>
     <div class="form-row"><label for="mqPort">Port</label><input id="mqPort" value="${def.port}" inputmode="numeric"></div>
     <div class="form-row"><label for="mqUser">User</label><input id="mqUser" value="${esc(def.user)}" autocomplete="off"></div>
-    <div class="form-row"><label for="mqPw">Password</label><input id="mqPw" type="password" autocomplete="new-password" placeholder="${def.has_password ? "empty: the server's broker password" : ""}"></div>
+    <div class="form-row"><label for="mqPw">Password</label><input id="mqPw" type="text" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="${def.has_password ? "empty: the server's broker password" : ""}"></div>
     ${def.loopback ? `<p class="warn-text">${esc(def.host)} is the server's own machine: the devices need the broker's network address.</p>` : ""}
     <p style="color:var(--muted)">The password travels over plain HTTP, like Tasmota's own web page.</p>`;
   if (!await confirmDialog("Enable MQTT", body, "Send")) return;
@@ -1774,7 +1777,7 @@ async function openOta(topic) {
 
 async function askHttpPassword(topic) {
   const body = `<p>The web password of ${esc(byTopic(topic)?.http ?? topic)} (kept by the server only while it runs).</p>
-    <input id="hpw" type="password" autocomplete="off" style="width:100%">`;
+    <input id="hpw" type="text" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" style="width:100%">`;
   if (!await confirmDialog("Web password", body, "OK")) return;
   const r = await jsonPost(`api/devices/${encodeURIComponent(topic)}/http-password`, { password: $("hpw").value });
   if (!r.ok) toast(r.text);
@@ -1877,7 +1880,7 @@ function openWifi(topic) {
     h += `<div class="wifi-slot"><b>SSId${slot}</b>: ${name ? esc(name) : "<i>not set</i>"} ${inUse ? `<span class="use">· in use</span>` : ""}`;
     if (!inUse && d.ap != null) {
       h += `<label>Network name<input id="wSsid${slot}" maxlength="32" value="${esc(name ?? "")}" autocomplete="off"></label>
-        <label>Password (8–63 characters)<input id="wPw${slot}" type="password" maxlength="63" autocomplete="new-password"></label>
+        <label>Password (8–63 characters)<input id="wPw${slot}" type="text" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" maxlength="63"></label>
         <div class="dlg-buttons"><button class="btn primary" data-wifi-save="${slot}" ${d.online !== true ? "disabled" : ""}>Save and restart</button></div>`;
     }
     h += `</div>`;
