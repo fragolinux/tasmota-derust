@@ -761,7 +761,7 @@ function render() {
   $("mver").innerHTML = `${me}${upd}`;
   $("banner").innerHTML = data.read_only
     ? `<div class="banner d-only">Read-only mode: you can look, but relays, Wi-Fi switching, SetOptions, console commands and upgrades are disabled. ${esc(data.read_only_hint || "")}</div>`
-    : !data.login ? `<div class="banner risk">${NO_LOGIN_RISK}${data.https ? "" : NO_TLS}</div>` : "";
+    : !data.login && !data.ingress ? `<div class="banner risk">${NO_LOGIN_RISK}${data.https ? "" : NO_TLS}</div>` : "";
 
   // Per-view info
   let info = "";
@@ -1029,7 +1029,7 @@ async function onAction(btn) {
   if (btn.dataset.act === "backup") return backupDevice(t);
   if (btn.dataset.act === "restore") return pickRestore(t);
   if (data.read_only) return readOnlyNotice();
-  const base = `/api/devices/${encodeURIComponent(t)}`;
+  const base = `api/devices/${encodeURIComponent(t)}`;
   if (btn.dataset.act === "power") return post(`${base}/power/${btn.dataset.n}`);
 
   if (btn.dataset.act === "forget") {
@@ -1088,7 +1088,7 @@ function openLight(topic) {
   if (!d || !d.light) return;
   const l = d.light;
   const st = { hue: l.hue ?? 0, sat: l.sat ?? 0, dimmer: l.dimmer ?? 100, ct: l.ct ?? 326, white: l.white ?? 0 };
-  const base = `/api/devices/${encodeURIComponent(topic)}`;
+  const base = `api/devices/${encodeURIComponent(topic)}`;
   const send = path => data.read_only ? readOnlyNotice() : post(`${base}/${path}`);
   $("lightTitle").textContent = `${d.name} — ${l.kind} light`;
   const slider = (id, label, min, max, v) => `<label class="lslider">${label}<span id="${id}V">${v}</span>
@@ -1177,25 +1177,26 @@ async function showSettings() {
     <p style="color:var(--muted)">Remembered by this browser.</p>`;
   const broker = data
     ? `<p><b>MQTT broker</b><br>${data.connected ? `Connected to ${esc(data.broker)}` : `Disconnected: ${esc(data.status)}`}</p>
-       <p style="color:var(--muted)">Set where the server runs: in the desktop app's Settings, or with the
-       DERUST_MQTT_HOST, DERUST_MQTT_PORT, DERUST_MQTT_USER and DERUST_MQTT_PASSWORD variables.</p>
+       ${data.ingress ? "" : `<p style="color:var(--muted)">Set where the server runs: in the desktop app's Settings, or with the
+       DERUST_MQTT_HOST, DERUST_MQTT_PORT, DERUST_MQTT_USER and DERUST_MQTT_PASSWORD variables.</p>`}
        <p><b>Read-only</b><br>${data.read_only ? `On: relays, Wi-Fi switching, SetOptions, console commands and upgrades are disabled. ${esc(data.read_only_hint || "")}`
          : "Off: commands are sent to the devices."}</p>
-       <p><b>Login</b><br>${data.login ? "Required for every visitor." : "None: anyone on this network can open this page."}</p>
+       ${data.ingress ? `<p style="color:var(--muted)">Broker, read-only mode and MQTT topics are set in the app's Configuration tab
+       in Home Assistant, which also takes care of login and HTTPS.</p>` : `<p><b>Login</b><br>${data.login ? "Required for every visitor." : "None: anyone on this network can open this page."}</p>
        <p style="color:var(--muted)">Set where the server runs: in the desktop app's Settings (Web server login), or with
        DERUST_WEB_USER and DERUST_WEB_PASSWORD.</p>
        <p><b>Connection</b><br>${data.https ? "HTTPS (self-signed certificate): encrypted."
          : "Plain HTTP without TLS: the login and all traffic travel in clear text on the network."}</p>
        <p style="color:var(--muted)">HTTPS is turned on in the desktop app's Settings, or with --https
-       (DERUST_WEB_HTTPS=1).</p>` : "";
+       (DERUST_WEB_HTTPS=1).</p>`}` : "";
   let topics = { patterns: [], devices: [] };
-  try { topics = await (await fetch("/api/topics", { cache: "no-store" })).json(); } catch {}
+  try { topics = await (await fetch("api/topics", { cache: "no-store" })).json(); } catch {}
   const tlist = [...topics.patterns, ...topics.devices.map(d => `${d.topic} ${d.full_topic}`)];
   const topicsHtml = `<p><b>MQTT topics</b> (devices on a custom FullTopic)<br>${tlist.length
       ? tlist.map(t => `<span class="mono">${esc(t)}</span>`).join("<br>") : "None: only the standard topics and tasmota/discovery."}</p>
-    <p style="color:var(--muted)">Set where the server runs: in the desktop app's Settings (MQTT topics), or in its config file.</p>`;
+    ${data?.ingress ? "" : `<p style="color:var(--muted)">Set where the server runs: in the desktop app's Settings (MQTT topics), or in its config file.</p>`}`;
   let ota = { custom_url: "", max_version: "" };
-  try { ota = await (await fetch("/api/ota", { cache: "no-store" })).json(); } catch {}
+  try { ota = await (await fetch("api/ota", { cache: "no-store" })).json(); } catch {}
   const fw = `<p><b>Firmware</b> (for every device; a device's Firmware source can differ)</p>
     <div class="form-row"><label for="otaUrl">Firmware server</label><input id="otaUrl" value="${esc(ota.custom_url)}" placeholder="official (empty), or http://server/{build}.bin.gz"></div>
     <div class="form-row"><label for="otaMax">Highest version</label><input id="otaMax" value="${esc(ota.max_version)}" placeholder="latest (empty), or e.g. 11.1.0"></div>
@@ -1205,7 +1206,7 @@ async function showSettings() {
   const closed = confirmDialog("Settings", `<div class="about">${theme}<hr>${fw}<hr>${broker}${topicsHtml}</div>`, "Close", true);
   dlg.onclick = async e => {
     if (e.target.id === "otaSave") {
-      const r = await jsonPost("/api/ota", { custom_url: $("otaUrl").value, max_version: $("otaMax").value });
+      const r = await jsonPost("api/ota", { custom_url: $("otaUrl").value, max_version: $("otaMax").value });
       $("otaMsg").textContent = r.ok ? "Saved." : r.text;
       return;
     }
@@ -1241,7 +1242,7 @@ async function showAbout() {
     return;
   }
   try {
-    const r = await fetch(`/api/changelog/${encodeURIComponent(target)}`);
+    const r = await fetch(`api/changelog/${encodeURIComponent(target)}`);
     if (!r.ok) throw new Error(await r.text());
     const c = await r.json();
     const box = opened === showAbout.opened && $("aboutNotes");
@@ -1260,7 +1261,7 @@ async function showAbout() {
 async function showChangelog(version) {
   let body;
   try {
-    const r = await fetch(`/api/changelog/${encodeURIComponent(version)}`);
+    const r = await fetch(`api/changelog/${encodeURIComponent(version)}`);
     if (!r.ok) throw new Error(await r.text());
     const c = await r.json();
     body = `<div class="changes">` + (c.sections.length ? c.sections.map(s =>
@@ -1284,7 +1285,7 @@ async function forgetAll() {
      <p>${off.length > 1 ? "They are" : "It is"} removed from the list, and the messages the broker keeps for ${off.length > 1 ? "them" : "it"} (last will, discovery…) are deleted.</p>
      <p style="color:var(--muted)">A device that comes back online shows up again by itself.</p>`,
     "Remove all");
-  if (ok) post("/api/forget-offline");
+  if (ok) post("api/forget-offline");
 }
 
 // ---------------------------------------------------------------- events
@@ -1337,8 +1338,8 @@ $("showOffline").addEventListener("change", e => {
   if (ui.showOffline && ui.view === "dashboard") toast("The dashboard shows online devices only", 2500);
 });
 $("search").addEventListener("input", e => { ui.search = e.target.value; render(); });
-$("refresh").addEventListener("click", () => post("/api/refresh"));
-$("mRefresh").addEventListener("click", () => { toast("Asking devices for status…"); post("/api/refresh"); });
+$("refresh").addEventListener("click", () => post("api/refresh"));
+$("mRefresh").addEventListener("click", () => { toast("Asking devices for status…"); post("api/refresh"); });
 $("msearch").addEventListener("input", e => { ui.search = e.target.value; $("search").value = ui.search; render(); });
 $("search").addEventListener("input", e => { $("msearch").value = e.target.value; });
 $("roTag").addEventListener("click", readOnlyNotice);
@@ -1358,7 +1359,7 @@ narrow.addEventListener("change", () => { renderHeader(); render(); });
 
 async function load() {
   try {
-    const r = await fetch("/api/state", { cache: "no-store" });
+    const r = await fetch("api/state", { cache: "no-store" });
     if (!r.ok) throw new Error(r.status);
     data = await r.json();
   } catch (e) {
@@ -1406,7 +1407,7 @@ async function openOptions(topic) {
 async function loadOptions() {
   if (!opt.topic || !$("optDlg").open) return;
   try {
-    const r = await fetch(`/api/devices/${encodeURIComponent(opt.topic)}/options`, { cache: "no-store" });
+    const r = await fetch(`api/devices/${encodeURIComponent(opt.topic)}/options`, { cache: "no-store" });
     if (!r.ok) throw new Error(await r.text());
     opt.view = await r.json();
   } catch (e) { $("optNote").innerHTML = `<span class="warn-text">${esc(String(e.message || e))}</span>`; return; }
@@ -1484,7 +1485,7 @@ async function changeOption(n, value) {
     if (!await confirmDialog(`Change SetOption${n} on ${d.name}?`, body, "Change")) return;
   }
   try {
-    const r = await fetch(`/api/devices/${encodeURIComponent(opt.topic)}/option/${n}/${value}`, { method: "POST" });
+    const r = await fetch(`api/devices/${encodeURIComponent(opt.topic)}/option/${n}/${value}`, { method: "POST" });
     if (!r.ok) toast(await r.text() || `Error ${r.status}`);
   } catch (e) { toast("Server not reachable"); }
   setTimeout(loadOptions, 700);
@@ -1551,7 +1552,7 @@ async function pollConsole() {
   if (!con.topic || !$("conDlg").open) return;
   let v;
   try {
-    const r = await fetch(`/api/devices/${encodeURIComponent(con.topic)}/console?after=${con.after}`, { cache: "no-store" });
+    const r = await fetch(`api/devices/${encodeURIComponent(con.topic)}/console?after=${con.after}`, { cache: "no-store" });
     if (!r.ok) return;
     v = await r.json();
   } catch { return; }
@@ -1577,7 +1578,7 @@ async function sendConsole(confirm = false) {
   if (!line || !con.topic) return;
   if (data.read_only) return readOnlyNotice();
   try {
-    const r = await fetch(`/api/devices/${encodeURIComponent(con.topic)}/console`, {
+    const r = await fetch(`api/devices/${encodeURIComponent(con.topic)}/console`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ line, confirm }) });
     // 428: the command can cut the device off (Wi-Fi, MQTT, reset): ask, then send confirmed.
     if (r.status === 428) {
@@ -1609,7 +1610,7 @@ function browseHistory(older) {
 
 async function loadFavourites() {
   try {
-    const r = await fetch("/api/console/favourites", { cache: "no-store" });
+    const r = await fetch("api/console/favourites", { cache: "no-store" });
     if (r.ok) con.favs = await r.json();
   } catch {}
   $("conFavs").innerHTML = con.favs.map((f, i) => f.command
@@ -1638,7 +1639,7 @@ $("favSave").addEventListener("click", async () => {
     name: $("favBody").querySelector(`[data-fav-name="${i}"]`).value,
     command: $("favBody").querySelector(`[data-fav-cmd="${i}"]`).value }));
   try {
-    const r = await fetch("/api/console/favourites", {
+    const r = await fetch("api/console/favourites", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(list) });
     if (!r.ok) return toast(await r.text() || `Error ${r.status}`);
   } catch { return toast("Server not reachable"); }
@@ -1663,7 +1664,7 @@ async function restartDevice(topic) {
   const ok = await confirmDialog(`Restart ${d.name}?`,
     `<p>The device restarts with its current settings (<span class="mono">Restart 1</span>) and is back in a few seconds.</p>`, "Restart");
   if (!ok) return;
-  post(`/api/devices/${encodeURIComponent(topic)}/restart`);
+  post(`api/devices/${encodeURIComponent(topic)}/restart`);
   toast(`${d.name} is restarting`);
 }
 
@@ -1688,7 +1689,7 @@ async function openFind() {
   const dlg = $("dlg");
   const done = confirmDialog("Find devices on the network", body, "Search");
   // The server's own network (address and netmask).
-  try { const r = await (await fetch("/api/search", { cache: "no-store" })).json(); if (r.range) $("findRange").value = r.range; } catch {}
+  try { const r = await (await fetch("api/search", { cache: "no-store" })).json(); if (r.range) $("findRange").value = r.range; } catch {}
   const show = () => {
     const s = data && data.search; if (!s || !$("findBar")) return;
     $("findBar").style.width = `${Math.round(100 * s.done / Math.max(1, s.total))}%`;
@@ -1697,7 +1698,7 @@ async function openFind() {
   };
   // The dialog stays open while it searches: Search starts it, Cancel closes.
   $("dlgOk").onclick = async () => {
-    const r = await jsonPost("/api/search", { range: $("findRange").value, password: $("findPw").value });
+    const r = await jsonPost("api/search", { range: $("findRange").value, password: $("findPw").value });
     if (!r.ok) { $("findMsg").textContent = r.text; return; }
     const t = setInterval(async () => { await load(); show(); if (!dlg.open || (data.search && !data.search.running)) clearInterval(t); }, 700);
   };
@@ -1720,7 +1721,7 @@ async function upgradeMany() {
     `<p style="color:var(--muted)">Do not power the devices off during the upgrade.</p>`;
   if (!start.length) return confirmDialog("Nothing to upgrade", body, "OK", true);
   if (!await confirmDialog(`Upgrade ${start.length} device${start.length > 1 ? "s" : ""}?`, body, "Upgrade")) return;
-  const r = await jsonPost("/api/upgrade-many", { topics: start.map(x => x.d.topic) });
+  const r = await jsonPost("api/upgrade-many", { topics: start.map(x => x.d.topic) });
   if (!r.ok) return toast(r.text);
   const failed = r.json || [];
   toast(failed.length ? failed.map(f => `${byTopic(f.topic)?.name ?? f.topic}: ${f.error}`).join(" · ") : `Upgrade started on ${start.length} device(s).`);
@@ -1732,7 +1733,7 @@ async function enableMqtt() {
   const devs = [...ui.selected].map(byTopic).filter(d => d && d.http);
   if (!devs.length) return;
   let def = { host: "", port: 1883, user: "", has_password: false, loopback: false };
-  try { def = await (await fetch("/api/enable-mqtt", { cache: "no-store" })).json(); } catch {}
+  try { def = await (await fetch("api/enable-mqtt", { cache: "no-store" })).json(); } catch {}
   const body = `<p>Connect to the broker: ${devs.map(d => esc(d.name)).join(", ")}.</p>
     <p style="color:var(--muted)">They get MQTT on (SetOption3 1), broker, port, user and password in one Backlog over HTTP, restart, and show up over MQTT.</p>
     <div class="form-row"><label for="mqHost">Broker</label><input id="mqHost" value="${esc(def.host)}"></div>
@@ -1743,7 +1744,7 @@ async function enableMqtt() {
     <p style="color:var(--muted)">The password travels over plain HTTP, like Tasmota's own web page.</p>`;
   if (!await confirmDialog("Enable MQTT", body, "Send")) return;
   const pw = $("mqPw").value;
-  const r = await jsonPost("/api/enable-mqtt", { topics: devs.map(d => d.topic), host: $("mqHost").value.trim(),
+  const r = await jsonPost("api/enable-mqtt", { topics: devs.map(d => d.topic), host: $("mqHost").value.trim(),
     port: parseInt($("mqPort").value, 10) || 0, user: $("mqUser").value.trim(), password: pw ? pw : null });
   if (!r.ok) return toast(r.text);
   const failed = r.json || [];
@@ -1755,8 +1756,8 @@ async function enableMqtt() {
 async function openOta(topic) {
   const d = byTopic(topic); if (!d) return;
   let o = { custom_url: null, max_version: null }, def = { custom_url: "", max_version: "" };
-  try { o = await (await fetch(`/api/devices/${encodeURIComponent(topic)}/ota`, { cache: "no-store" })).json(); } catch {}
-  try { def = await (await fetch("/api/ota", { cache: "no-store" })).json(); } catch {}
+  try { o = await (await fetch(`api/devices/${encodeURIComponent(topic)}/ota`, { cache: "no-store" })).json(); } catch {}
+  try { def = await (await fetch("api/ota", { cache: "no-store" })).json(); } catch {}
   const body = `<label class="check"><input type="checkbox" id="oOwnUrl" ${o.custom_url != null ? "checked" : ""}> Own firmware server for this device</label>
     <div class="form-row"><label for="oUrl">Server</label><input id="oUrl" value="${esc(o.custom_url ?? "")}" placeholder="empty: official; or http://server/{build}.bin.gz"></div>
     <p style="color:var(--muted)">Default: ${esc(def.custom_url || "official server")}</p>
@@ -1764,7 +1765,7 @@ async function openOta(topic) {
     <div class="form-row"><label for="oMax">Highest version</label><input id="oMax" value="${esc(o.max_version ?? "")}" placeholder="empty: latest; or e.g. 11.1.0"></div>
     <p style="color:var(--muted)">Default: ${esc(def.max_version || "latest")}</p>`;
   if (!await confirmDialog(`${d.name} — Firmware source`, body, "Save")) return;
-  const r = await jsonPost(`/api/devices/${encodeURIComponent(topic)}/ota`, {
+  const r = await jsonPost(`api/devices/${encodeURIComponent(topic)}/ota`, {
     custom_url: $("oOwnUrl").checked ? $("oUrl").value : null,
     max_version: $("oOwnMax").checked ? $("oMax").value : null });
   toast(r.ok ? `${d.name}: firmware source saved.` : r.text);
@@ -1775,7 +1776,7 @@ async function askHttpPassword(topic) {
   const body = `<p>The web password of ${esc(byTopic(topic)?.http ?? topic)} (kept by the server only while it runs).</p>
     <input id="hpw" type="password" autocomplete="off" style="width:100%">`;
   if (!await confirmDialog("Web password", body, "OK")) return;
-  const r = await jsonPost(`/api/devices/${encodeURIComponent(topic)}/http-password`, { password: $("hpw").value });
+  const r = await jsonPost(`api/devices/${encodeURIComponent(topic)}/http-password`, { password: $("hpw").value });
   if (!r.ok) toast(r.text);
   setTimeout(load, 800);
 }
@@ -1825,7 +1826,7 @@ async function backupDevice(topic) {
   toast(`Backing up ${d.name}…`);
   let r;
   try {
-    r = await withPassword(d.name, pw => fetch(`/api/devices/${encodeURIComponent(topic)}/backup`,
+    r = await withPassword(d.name, pw => fetch(`api/devices/${encodeURIComponent(topic)}/backup`,
       { method: "POST", headers: pw ? { "X-Web-Password": pw } : {} }));
   } catch (e) { return toast("Server not reachable"); }
   if (!r) return;
@@ -1859,7 +1860,7 @@ async function restoreDevice(topic, file) {
   toast(`Restoring ${d.name}…`);
   let r;
   try {
-    r = await withPassword(d.name, pw => fetch(`/api/devices/${encodeURIComponent(topic)}/restore`,
+    r = await withPassword(d.name, pw => fetch(`api/devices/${encodeURIComponent(topic)}/restore`,
       { method: "POST", body, headers: Object.assign({ "Content-Type": "application/octet-stream" }, pw ? { "X-Web-Password": pw } : {}) }));
   } catch (e) { return toast("Server not reachable"); }
   if (!r) return;
@@ -1896,7 +1897,7 @@ function openWifi(topic) {
       "Save and restart");
     if (!ok) return;
     try {
-      const r = await fetch(`/api/devices/${encodeURIComponent(topic)}/wifi/${slot}`,
+      const r = await fetch(`api/devices/${encodeURIComponent(topic)}/wifi/${slot}`,
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ssid, password }) });
       if (!r.ok) return toast(await r.text() || `Error ${r.status}`);
       $("wifiDlg").close();

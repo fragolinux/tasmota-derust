@@ -299,6 +299,12 @@ The server also refuses commands sent by other web sites through a visitor's bro
 it. Behind a reverse proxy with its own domain, list that name in `DERUST_ALLOWED_HOSTS`
 (comma-separated).
 
+## Home Assistant app
+
+The web version also runs as a Home Assistant app (formerly add-on), in the sidebar: login and
+HTTPS are Home Assistant's, and the broker comes from the Mosquitto app. Add this repository in
+*Settings > Apps > App store > ⋮ > Repositories*; see [its documentation](homeassistant/DOCS.md).
+
 ## Android app
 
 `android/` is a Kotlin + Jetpack Compose app for Android 13 or newer. The device logic is the

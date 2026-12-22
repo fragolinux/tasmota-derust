@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -61,7 +61,25 @@ struct AppState {
     /// Whether visitors must log in.
     login: bool,
     https: bool,
+    /// Set when the page is served inside Home Assistant.
+    ingress: Option<Arc<Ingress>>,
 }
+
+/// Running as a Home Assistant app: the page is reached through Home Assistant's ingress
+/// proxy, which has already checked who the visitor is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ingress {
+    /// The only address that may connect: the ingress proxy.
+    pub proxy: IpAddr,
+    /// The home network, offered as the search range (the container's own is useless).
+    pub search_range: Option<String>,
+    /// The broker's address as the devices see it, offered by "Enable MQTT" (the app itself
+    /// uses a name that only exists inside Home Assistant).
+    pub device_mqtt_host: Option<String>,
+}
+
+/// The Supervisor's fixed address, where ingress requests come from.
+pub const INGRESS_PROXY: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(172, 30, 32, 2));
 
 /// `/api/state`: the session snapshot plus the read-only hint.
 #[derive(Serialize)]
@@ -73,6 +91,8 @@ struct StateReply {
     login: bool,
     /// Served over HTTPS (otherwise everything travels in clear text).
     https: bool,
+    /// Served inside Home Assistant, which takes care of login and HTTPS.
+    ingress: bool,
 }
 
 /// Default address: every network interface, so phones on the same Wi-Fi can connect;
@@ -90,12 +110,29 @@ pub fn router(
     login: &WebLogin,
     https: bool,
 ) -> Router {
+    build_router(session, read_only_hint, login, https, None)
+}
+
+/// [`router`] for a Home Assistant app: only `ingress.proxy` may connect, and there is no
+/// login of its own. Serve it with `into_make_service_with_connect_info::<SocketAddr>()`.
+pub fn ingress_router(session: Arc<Session>, read_only_hint: &str, ingress: Ingress) -> Router {
+    build_router(session, read_only_hint, &WebLogin::default(), false, Some(ingress))
+}
+
+fn build_router(
+    session: Arc<Session>,
+    read_only_hint: &str,
+    login: &WebLogin,
+    https: bool,
+    ingress: Option<Ingress>,
+) -> Router {
+    let ingress = ingress.map(Arc::new);
     let auth = Arc::new(Auth {
         login: login.is_set().then(|| login.clone()),
         checked: Mutex::new(HashSet::new()),
         gate: tokio::sync::Semaphore::new(1),
     });
-    Router::new()
+    let router = Router::new()
         .route("/", get(|| async { Html(INDEX.as_str()) }))
         .route("/api/state", get(api_state))
         .route("/api/changelog/{version}", get(api_changelog))
@@ -139,8 +176,28 @@ pub fn router(
             read_only_hint: read_only_hint.into(),
             login: login.is_set(),
             https,
-        })
-        .layer(middleware::from_fn_with_state(auth, guard))
+            ingress: ingress.clone(),
+        });
+    match ingress {
+        Some(i) => router.layer(middleware::from_fn_with_state(i.proxy, ingress_guard)),
+        None => router.layer(middleware::from_fn_with_state(auth, guard)),
+    }
+}
+
+/// Inside Home Assistant the checks of [`guard`] are not needed, and the `Host` one would
+/// refuse a Home Assistant opened from outside by its public name: the proxy only forwards
+/// requests carrying a session cookie that other sites cannot send (SameSite=Strict). What
+/// matters is that nobody goes around the proxy.
+async fn ingress_guard(
+    State(proxy): State<IpAddr>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if peer.ip().to_canonical() != proxy {
+        return (StatusCode::FORBIDDEN, "Open this page from Home Assistant.").into_response();
+    }
+    next.run(req).await
 }
 
 /// Refuses requests that other web sites can make through a visitor's browser.
@@ -599,6 +656,23 @@ pub fn standalone_main(read_only: bool) {
     if let Some(v) = env("DERUST_WEB_PASSWORD") {
         cfg.web_login = WebLogin::new(&cfg.web_login.username, &v);
     }
+    // Custom MQTT topics from the environment (one per line) replace the config's.
+    let (patterns, devices) = (env("DERUST_MQTT_PATTERNS"), env("DERUST_MQTT_DEVICES"));
+    if patterns.is_some() || devices.is_some() {
+        cfg.topics = tasmota_derust_core::topics::Topics::from_lines(
+            &patterns.unwrap_or_default(),
+            &devices.unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Invalid MQTT topics: {e}");
+            std::process::exit(2);
+        });
+    }
+    let ingress = env("DERUST_INGRESS").filter(|v| v != "0").map(|_| Ingress {
+        proxy: INGRESS_PROXY,
+        search_range: env("DERUST_SEARCH_RANGE"),
+        device_mqtt_host: env("DERUST_DEVICE_MQTT_HOST"),
+    });
     if cfg.broker.host.trim().is_empty() {
         eprintln!(
             "No MQTT broker configured. Set it in the desktop app or with DERUST_MQTT_HOST \
@@ -607,7 +681,9 @@ pub fn standalone_main(read_only: bool) {
         std::process::exit(2);
     }
 
-    let hint = if read_only {
+    let hint = if read_only && ingress.is_some() {
+        "Turn it off in the app's Configuration tab in Home Assistant."
+    } else if read_only {
         "This server is the read-only one: run tasmota-derust-web-rw to allow commands."
     } else {
         ""
@@ -625,6 +701,13 @@ pub fn standalone_main(read_only: bool) {
                 std::process::exit(1);
             });
         let mode = if read_only { "read-only" } else { "READ-WRITE" };
+        if let Some(ingress) = ingress {
+            println!("Tasmota Derust web for Home Assistant on {listen}  ({mode})");
+            let app = ingress_router(session, hint, ingress)
+                .into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, app).await.unwrap();
+            return;
+        }
         let login = if cfg.web_login.is_set() {
             "login required"
         } else {
@@ -703,6 +786,7 @@ async fn api_state(State(st): State<AppState>) -> Json<StateReply> {
         read_only_hint: st.read_only_hint.to_string(),
         login: st.login,
         https: st.https,
+        ingress: st.ingress.is_some(),
     })
 }
 
@@ -853,9 +937,12 @@ struct RangeReply {
 }
 
 /// The server's own network (address and netmask), offered as the search range.
-async fn api_search_range() -> Json<RangeReply> {
+async fn api_search_range(State(st): State<AppState>) -> Json<RangeReply> {
     Json(RangeReply {
-        range: tasmota_derust_core::http_dev::local_range(),
+        range: match &st.ingress {
+            Some(i) => i.search_range.clone(),
+            None => tasmota_derust_core::http_dev::local_range(),
+        },
     })
 }
 
@@ -870,7 +957,12 @@ struct SearchBody {
 /// Searches the network for Tasmota devices over HTTP (read-only: Status 0 to each address).
 async fn api_search(State(st): State<AppState>, Json(b): Json<SearchBody>) -> Response {
     let pw = Some(b.password).filter(|p| !p.is_empty());
-    match st.session.search(&b.range, pw) {
+    // An empty range means "this network": inside Home Assistant that is the container's.
+    let range = match &st.ingress {
+        Some(i) if b.range.trim().is_empty() => i.search_range.as_deref().unwrap_or_default(),
+        _ => &b.range,
+    };
+    match st.session.search(range, pw) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.message()).into_response(),
     }
@@ -907,7 +999,12 @@ async fn api_upgrade_many(State(st): State<AppState>, Json(b): Json<TopicsBody>)
 }
 
 async fn api_mqtt_defaults(State(st): State<AppState>) -> Json<tasmota_derust_core::session::MqttDefaults> {
-    Json(st.session.broker_settings())
+    let mut d = st.session.broker_settings();
+    if let Some(host) = st.ingress.as_ref().and_then(|i| i.device_mqtt_host.clone()) {
+        d.host = host;
+        d.loopback = false;
+    }
+    Json(d)
 }
 
 #[derive(Deserialize)]
@@ -1205,6 +1302,84 @@ mod tests {
 
         w.stop();
         assert!(TcpStream::connect(addr).is_err());
+    }
+
+    /// Serves the Home Assistant router on a free loopback port, `proxy` being the only
+    /// address allowed in.
+    fn serve_ingress(proxy: &str) -> SocketAddr {
+        let broker = BrokerConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            ..Default::default()
+        };
+        let session = Arc::new(Session::start(&broker, true, Arc::new(|| {})));
+        let app = ingress_router(
+            session,
+            "Configuration tab.",
+            Ingress {
+                proxy: proxy.parse().unwrap(),
+                search_range: Some("192.168.1.0/24".into()),
+                device_mqtt_host: Some("192.168.1.39".into()),
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+                    axum::serve(listener, app).await.unwrap();
+                });
+        });
+        addr
+    }
+
+    #[test]
+    fn ingress_works_behind_a_public_name() {
+        let addr = serve_ingress("127.0.0.1");
+        let get = |path: &str| {
+            http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: ha.example.com\r\nConnection: close\r\n\r\n"),
+            )
+        };
+        let state = get("/api/state");
+        assert!(state.starts_with("HTTP/1.1 200"), "{state}");
+        assert!(state.contains("\"ingress\":true"));
+        assert!(get("/api/search").contains("192.168.1.0/24"));
+        let mqtt = get("/api/enable-mqtt");
+        assert!(mqtt.contains("\"host\":\"192.168.1.39\"") && mqtt.contains("\"loopback\":false"));
+        // Read-only still refuses commands, and says where to turn it off.
+        let cmd = http(
+            addr,
+            "POST /api/devices/x/power/1 HTTP/1.1\r\nHost: ha.example.com\r\n\
+             Origin: https://ha.example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(cmd.starts_with("HTTP/1.1 403") && cmd.contains("Configuration tab."), "{cmd}");
+    }
+
+    #[test]
+    fn ingress_refuses_anyone_but_the_proxy() {
+        let addr = serve_ingress("172.30.32.2");
+        for path in ["/", "/api/state"] {
+            let r = http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+            );
+            assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        }
+    }
+
+    /// Ingress serves the page under a path of its own: absolute URLs would miss it.
+    #[test]
+    fn page_uses_relative_api_paths() {
+        assert!(INDEX_HTML.contains("\"api/state\""));
+        assert!(!INDEX_HTML.contains("\"/api/") && !INDEX_HTML.contains("`/api/"));
     }
 
     #[test]

@@ -1,0 +1,22 @@
+configuration:
+  read_only:
+    name: Sola lettura
+    description: Solo consultazione. Disattivala per comandare i relè, cambiare impostazioni e aggiornare il firmware.
+  mqtt_host:
+    name: Broker MQTT
+    description: Vuoto per usare l'app Mosquitto broker.
+  mqtt_port:
+    name: Porta MQTT
+    description: Usata con un tuo broker; 1883 se vuota.
+  mqtt_user:
+    name: Utente MQTT
+    description: Usato con un tuo broker.
+  mqtt_password:
+    name: Password MQTT
+    description: Usata con un tuo broker.
+  mqtt_patterns:
+    name: Modelli di FullTopic
+    description: "Per dispositivi con un FullTopic personalizzato, ad es. casa/+/%prefix%/%topic%/"
+  mqtt_devices:
+    name: Singoli dispositivi con un loro FullTopic
+    description: "Topic, uno spazio, il suo FullTopic, ad es. presa1 casa/garage/%prefix%/%topic%/"

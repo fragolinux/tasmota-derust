@@ -1,0 +1,22 @@
+configuration:
+  read_only:
+    name: Read-only
+    description: Only look. Turn it off to switch relays, change settings and upgrade firmware.
+  mqtt_host:
+    name: MQTT broker
+    description: Leave empty to use the Mosquitto broker app.
+  mqtt_port:
+    name: MQTT port
+    description: Used with your own broker; 1883 when empty.
+  mqtt_user:
+    name: MQTT user
+    description: Used with your own broker.
+  mqtt_password:
+    name: MQTT password
+    description: Used with your own broker.
+  mqtt_patterns:
+    name: FullTopic patterns
+    description: "For devices on a custom FullTopic, e.g. home/+/%prefix%/%topic%/"
+  mqtt_devices:
+    name: Single devices with their own FullTopic
+    description: "Topic, a space, its FullTopic, e.g. plug1 site/garage/%prefix%/%topic%/"
